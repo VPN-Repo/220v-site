@@ -61,6 +61,7 @@ import ReferralPromoStrip from "@/components/ReferralPromoStrip";
 import PasswordNudge from "@/components/PasswordNudge";
 import TrialOffer from "@/components/TrialOffer";
 import ConnectWizard from "@/components/ConnectWizard";
+import AutoRenewStrip from "@/components/AutoRenewStrip";
 import { isPasswordNudgeDismissed } from "@/lib/passwordNudge";
 import DashboardSidebar, { type DashboardSidebarItem } from "@/components/DashboardSidebar";
 import PasswordDialog from "@/components/PasswordDialog";
@@ -1023,6 +1024,8 @@ const Dashboard = () => {
                 </span>
               </div>
             </section>
+
+            <AutoRenewStrip />
 
             <div className="dash-grid">
               <section className="dash-card">

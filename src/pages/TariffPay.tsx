@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { Loader2 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -14,10 +14,11 @@ import LandingShell from "@/pages/landing/LandingShell";
 import LandingFooter from "@/pages/landing/LandingFooter";
 import { isActivePaidSubscription, subscriptionMsLeft } from "@/lib/lteTraffic";
 import { track } from "@/lib/funnel";
+import { autoRenewMethod, autoRenewPeriodText } from "@/lib/autoRenew";
 
 type BillingMeta = {
   payments?: BillingPaymentMethod[];
-  products?: { product_key: string; price: number | null }[];
+  products?: { product_key: string; price: number | null; auto_renew?: boolean }[];
 };
 
 const TARIFF_PRODUCT_KEY: Record<number, string> = {
@@ -58,6 +59,7 @@ const TariffPay = () => {
   const [billingLoading, setBillingLoading] = useState(true);
   const [billingError, setBillingError] = useState<string | null>(null);
   const [paymentLoading, setPaymentLoading] = useState<number | null>(null);
+  const [autoRenew, setAutoRenew] = useState(false);
   const { activePromo, refreshActivePromo } = usePromo();
   useEffect(() => {
     if (!productKey) {
@@ -99,12 +101,17 @@ const TariffPay = () => {
 
   const paymentMethods = billingMeta?.payments?.length ? billingMeta.payments : DEFAULT_PAYMENTS;
 
-  const price = useMemo(() => {
-    const product = billingMeta?.products?.find((p) => p.product_key === productKey);
-    return typeof product?.price === "number" ? product.price : null;
-  }, [billingMeta, productKey]);
+  const product = useMemo(
+    () => billingMeta?.products?.find((p) => p.product_key === productKey),
+    [billingMeta, productKey],
+  );
+  const price = typeof product?.price === "number" ? product.price : null;
+  // The box is shown only when the brand pays through Cashera and RMW says the tariff can renew.
+  const renewMethod = billingMeta?.payments?.length ? autoRenewMethod(billingMeta.payments) : null;
+  const canAutoRenew = Boolean(renewMethod && product?.auto_renew && price != null);
+  const autoRenewOn = canAutoRenew && autoRenew && !activePromo;
 
-  const handlePayment = async (paymentMethod: number) => {
+  const handlePayment = async (paymentMethod: number, withAutoRenew = false) => {
     if (!userUuid || !productKey) return;
     setPaymentLoading(paymentMethod);
     try {
@@ -112,7 +119,7 @@ const TariffPay = () => {
       const { data, error: fnError } = await apiPost<{ payment_url?: string }>("/checkout", {
         product_key: productKey,
         payment_method: paymentMethod,
-        ...promoCheckoutFields(activePromo),
+        ...(withAutoRenew ? { auto_renew: true, auto_renew_consent: true } : promoCheckoutFields(activePromo)),
       });
       if (fnError) throw fnError;
       const paymentUrl =
@@ -195,7 +202,48 @@ const TariffPay = () => {
                 ) : (
                   <>
                     <PromoCheckoutNotice promo={activePromo} />
+                    {canAutoRenew && renewMethod && price != null ? (
+                      <div className="pay-page__autorenew">
+                        <label className="pay-page__autorenew-check">
+                          <input
+                            type="checkbox"
+                            checked={autoRenewOn}
+                            disabled={Boolean(activePromo) || paymentLoading !== null}
+                            onChange={(e) => setAutoRenew(e.target.checked)}
+                          />
+                          <span>
+                            Продлевать автоматически: {price.toLocaleString("ru-RU")} ₽{" "}
+                            {autoRenewPeriodText("monthly", months)} через СБП, пока вы не отключите. Согласен с{" "}
+                            <Link to="/terms" target="_blank" rel="noopener noreferrer">
+                              условиями автоплатежа
+                            </Link>
+                            .
+                          </span>
+                        </label>
+                        <p className="pay-page__autorenew-note">
+                          {activePromo
+                            ? "С промокодом автопродление не подключается."
+                            : `Первое списание сейчас, дальше ${autoRenewPeriodText("monthly", months)}. Отключить можно в личном кабинете в один клик.`}
+                        </p>
+                      </div>
+                    ) : null}
                     <span className="plan__eyebrow">Способ оплаты</span>
+                    {autoRenewOn && renewMethod ? (
+                      <div className="pay-page__methods">
+                        <button
+                          type="button"
+                          className="btn btn--ghost btn--wide pay-page__method"
+                          disabled={paymentLoading !== null || !userUuid}
+                          onClick={() => void handlePayment(renewMethod.id, true)}
+                        >
+                          {paymentLoading === renewMethod.id ? (
+                            <Loader2 className="pay-page__spinner pay-page__spinner--sm" aria-label="Загрузка" />
+                          ) : (
+                            "СБП с автопродлением"
+                          )}
+                        </button>
+                      </div>
+                    ) : (
                     <div className="pay-page__methods">
                       {paymentMethods.map((m) => (
                         <button
@@ -218,6 +266,7 @@ const TariffPay = () => {
                         </button>
                       ))}
                     </div>
+                    )}
                   </>
                 )}
               </div>

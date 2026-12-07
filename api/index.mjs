@@ -112,6 +112,26 @@ function getBillingAllowedHosts() {
 
 const BILLING_ALLOWED_HOSTS = getBillingAllowedHosts();
 
+// Cashera sends auto-renewal confirmation to its own form or straight to the provider's page, so
+// those links are checked against AUTORENEW_ALLOWED_HOSTS when it is set, otherwise any https.
+const AUTORENEW_ALLOWED_HOSTS = new Set(
+  (process.env.AUTORENEW_ALLOWED_HOSTS || "")
+    .split(",")
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean),
+);
+
+function isAllowedAutoRenewUrl(url) {
+  if (isAllowedPaymentUrl(url)) return true;
+  try {
+    const u = new URL(url);
+    if (u.protocol !== "https:") return false;
+    return AUTORENEW_ALLOWED_HOSTS.size === 0 || AUTORENEW_ALLOWED_HOSTS.has(u.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
 function isAllowedPaymentUrl(url) {
   if (!url || typeof url !== "string") return false;
   try {
@@ -131,6 +151,9 @@ const checkoutSchema = z.object({
   payment_method: z.union([z.number().int(), z.string()]),
   // The code the browser shows as saved. Only compared with the session, never sent to RMW.
   expected_promo_code: z.string().trim().min(1).max(64).transform((code) => code.toUpperCase()).optional(),
+  // Cashera auto-renewal; the consent flag is the ticked box with the charge terms.
+  auto_renew: z.boolean().optional(),
+  auto_renew_consent: z.boolean().optional(),
 });
 const applyPromoCodeSchema = z.object({
   promo_code: z.string().trim().toUpperCase().regex(/^[A-Z0-9_-]{2,64}$/),
@@ -698,6 +721,7 @@ async function getRmwBillingMeta({ allowCache = true } = {}) {
           ? p.traffic_limit_bytes
           : Number(p?.traffic_limit_bytes ?? 0),
       type: typeof p?.type === "string" ? p.type : "",
+      auto_renew: p?.auto_renew === true,
     }))
     .filter((p) => p.name && Number.isFinite(p.price));
 
@@ -1794,6 +1818,63 @@ app.get("/api/me/devices", requireSession, async (req, res) => {
   }
 });
 
+// Auto-renewal state for the cabinet. RMW answers {ok, auto_renew: {enabled, status, ...}}.
+app.get("/api/me/auto-renew", requireSession, async (req, res) => {
+  try {
+    const ref = assertValidUuid(req.session.userUuid);
+    const rmwUrl = rmwBaseUrl();
+    const rmwKey = rmwApiKey();
+    if (!rmwUrl || !rmwKey) return clientError(res, 500, "Сервис оплаты временно недоступен");
+    const r = await fetchWithTimeout(`${rmwUrl}/v1/users/${encodeURIComponent(ref)}/auto-renew`, {
+      method: "GET",
+      headers: { "X-Api-Key": rmwKey },
+    });
+    // RMW without auto-renewal answers 404 on the route: show nothing.
+    if (r.status === 404) return res.json({ auto_renew: { enabled: false } });
+    const data = await r.json().catch(() => null);
+    if (!r.ok || !data || typeof data.auto_renew !== "object") {
+      return clientError(res, 502, "Не удалось загрузить автопродление");
+    }
+    const a = data.auto_renew || {};
+    return res.json({
+      auto_renew: {
+        enabled: a.enabled === true,
+        status: typeof a.status === "string" ? a.status : "",
+        tariff_key: typeof a.tariff_key === "string" ? a.tariff_key : "",
+        amount: typeof a.amount === "number" ? a.amount : null,
+        interval: typeof a.interval === "string" ? a.interval : "",
+        interval_count: typeof a.interval_count === "number" ? a.interval_count : 0,
+        next_charge_at: typeof a.next_charge_at === "string" ? a.next_charge_at : null,
+        confirmation_url:
+          typeof a.confirmation_url === "string" && isAllowedAutoRenewUrl(a.confirmation_url) ? a.confirmation_url : null,
+      },
+    });
+  } catch (err) {
+    return serverError(res, req, err);
+  }
+});
+
+app.post("/api/me/auto-renew/cancel", requireSession, checkoutSessionLimiter, async (req, res) => {
+  try {
+    const ref = assertValidUuid(req.session.userUuid);
+    const rmwUrl = rmwBaseUrl();
+    const rmwKey = rmwApiKey();
+    if (!rmwUrl || !rmwKey) return clientError(res, 500, "Сервис оплаты временно недоступен");
+    const r = await fetchWithTimeout(`${rmwUrl}/v1/users/${encodeURIComponent(ref)}/auto-renew/cancel`, {
+      method: "POST",
+      headers: { "X-Api-Key": rmwKey },
+    });
+    if (r.status === 404) return res.json({ ok: true, cancelled: 0 });
+    if (!r.ok) {
+      req.log.warn({ status: r.status }, "RMW auto-renew cancel failed");
+      return clientError(res, 502, "Не получилось отключить автопродление. Повторите через минуту или напишите в поддержку.");
+    }
+    return res.json({ ok: true });
+  } catch (err) {
+    return serverError(res, req, err);
+  }
+});
+
 // One RMW call for both the manual days form below and ?pdays= links (api/promo.mjs).
 function requestRmwPromoApply(userRef, promoCode) {
   const rmwUrl = rmwBaseUrl();
@@ -2019,6 +2100,7 @@ app.get("/api/billing/meta", async (req, res) => {
         duration: rmwProduct ? rmwProduct.duration : null,
         traffic_limit_bytes: rmwProduct ? rmwProduct.traffic_limit_bytes : null,
         type: rmwProduct ? rmwProduct.type : null,
+        auto_renew: rmwProduct ? rmwProduct.auto_renew === true : false,
       };
     });
 
@@ -2099,6 +2181,10 @@ app.post("/api/checkout", requireSession, checkoutSessionLimiter, async (req, re
     }
 
     const { product_key, payment_method, expected_promo_code } = parsed.data;
+    const autoRenew = parsed.data.auto_renew === true;
+    if (autoRenew && parsed.data.auto_renew_consent !== true) {
+      return clientError(res, 400, "Отметьте согласие на автопродление", { code: "auto_renew_consent" });
+    }
     if (!VALID_CHECKOUT_PRODUCTS.has(product_key)) {
       return clientError(res, 400, "Некорректный тариф");
     }
@@ -2111,6 +2197,9 @@ app.post("/api/checkout", requireSession, checkoutSessionLimiter, async (req, re
 
     const ref = assertValidUuid(req.session.userUuid);
     const promo = activePromo(req.session);
+    if (autoRenew && promo) {
+      return clientError(res, 409, "Автопродление не сочетается с промокодом", { code: "auto_renew_promo" });
+    }
     const promoSnapshot = req.session.activePromo;
     // The browser may only assert which code it expects; RMW gets the code from the session alone.
     // A mismatch means the discount is gone, so no full-price payment is created behind the user's back.
@@ -2153,8 +2242,14 @@ app.post("/api/checkout", requireSession, checkoutSessionLimiter, async (req, re
           code: "promo_provider_unsupported",
         });
       }
-      if (!meta.products.some((p) => p.name === tariff_key)) {
+      const product = meta.products.find((p) => p.name === tariff_key);
+      if (!product) {
         return clientError(res, 400, "Этот тариф не поддерживается");
+      }
+      if (autoRenew && (method.provider !== "cashera" || !product.auto_renew)) {
+        return clientError(res, 400, "Автопродление недоступно для этого тарифа или способа оплаты", {
+          code: "auto_renew_unavailable",
+        });
       }
     } catch (err) {
       req.log.error({ err }, "billing meta validation failed");
@@ -2184,6 +2279,7 @@ app.post("/api/checkout", requireSession, checkoutSessionLimiter, async (req, re
       return_url: returnUrl,
       failed_url: failedUrl,
       ...(promo ? { promo_code: promo.code } : {}),
+      ...(autoRenew ? { auto_renew: true, auto_renew_consent: true } : {}),
     };
 
     const r = await fetchWithTimeout(`${rmwUrl}/v1/billing/checkout`, {
@@ -2216,6 +2312,14 @@ app.post("/api/checkout", requireSession, checkoutSessionLimiter, async (req, re
         await updateSessionPromo(req.session.sid, null, promoSnapshot);
         return clientError(res, 400, "Промокод недействителен или больше не действует", { code: "promo_code_invalid" });
       }
+      if (autoRenew && r.status === 409) {
+        return clientError(res, 409, "Автопродление уже подключено. Управлять им можно в личном кабинете.", {
+          code: "auto_renew_active",
+        });
+      }
+      if (autoRenew) {
+        return clientError(res, r.status >= 500 ? 502 : 400, "Не получилось подключить автопродление. Можно оплатить без него.");
+      }
       if (promo && upstreamError.includes("payment amount must be greater than zero")) {
         return clientError(res, 400, "К этому тарифу промокод не применяется. Можно выбрать другой вариант.", {
           code: "promo_not_applicable",
@@ -2229,7 +2333,10 @@ app.post("/api/checkout", requireSession, checkoutSessionLimiter, async (req, re
         ? data.payment_url
         : "";
 
-    if (paymentUrl && !isAllowedPaymentUrl(paymentUrl)) {
+    if (autoRenew && !paymentUrl) {
+      return clientError(res, 502, "Не получилось открыть подтверждение автопродления. Повторите позже.");
+    }
+    if (paymentUrl && !(autoRenew ? isAllowedAutoRenewUrl(paymentUrl) : isAllowedPaymentUrl(paymentUrl))) {
       let paymentUrlHost = "";
       try {
         paymentUrlHost = new URL(paymentUrl).hostname;
