@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { Loader2 } from "lucide-react";
 import { toast } from "sonner";
@@ -60,6 +60,8 @@ const TariffPay = () => {
   const [billingError, setBillingError] = useState<string | null>(null);
   const [paymentLoading, setPaymentLoading] = useState<number | null>(null);
   const [autoRenew, setAutoRenew] = useState(false);
+  // Cashera SBP opens its own step: pay once or with auto-renewal.
+  const [sbpStep, setSbpStep] = useState(false);
   const autoRenewEnabled = useAutoRenewEnabled();
   const { activePromo, refreshActivePromo } = usePromo();
   useEffect(() => {
@@ -107,7 +109,7 @@ const TariffPay = () => {
     [billingMeta, productKey],
   );
   const price = typeof product?.price === "number" ? product.price : null;
-  // The box sits under the SBP method and only while SBP goes through Cashera and RMW says the tariff can renew.
+  // The choice appears after SBP is picked, only while SBP goes through Cashera and RMW says the tariff can renew.
   const renewMethod = billingMeta?.payments?.length ? autoRenewMethod(billingMeta.payments) : null;
   const canAutoRenew = Boolean(renewMethod && product?.auto_renew && price != null && !autoRenewEnabled);
   const autoRenewOn = canAutoRenew && autoRenew && !activePromo;
@@ -203,59 +205,86 @@ const TariffPay = () => {
                 ) : (
                   <>
                     <PromoCheckoutNotice promo={activePromo} />
-                    <span className="plan__eyebrow">Способ оплаты</span>
-                    <div className="pay-page__methods">
-                      {paymentMethods.map((m) => {
-                        const renewHere = canAutoRenew && renewMethod?.id === m.id && price != null;
-                        const withAutoRenew = renewHere && autoRenewOn;
-                        return (
-                          <Fragment key={m.id}>
+                    {sbpStep && renewMethod && canAutoRenew && !activePromo && price != null ? (
+                      <>
+                        <span className="plan__eyebrow">Оплата по СБП</span>
+                        <div className="pay-page__autorenew">
+                          <label className="pay-page__autorenew-check">
+                            <input
+                              type="checkbox"
+                              checked={autoRenewOn}
+                              disabled={Boolean(activePromo) || paymentLoading !== null}
+                              onChange={(e) => setAutoRenew(e.target.checked)}
+                            />
+                            <span>
+                              Продлевать автоматически: {price.toLocaleString("ru-RU")} ₽{" "}
+                              {autoRenewPeriodText("monthly", months)}, пока вы не отключите. Согласен с{" "}
+                              <Link to="/terms" target="_blank" rel="noopener noreferrer">
+                                условиями автоплатежа
+                              </Link>
+                              .
+                            </span>
+                          </label>
+                          <p className="pay-page__autorenew-note">
+                            {activePromo
+                              ? "С промокодом автопродление не подключается."
+                              : `Первое списание сейчас, дальше ${autoRenewPeriodText("monthly", months)}. Отключить можно в личном кабинете в один клик.`}
+                          </p>
+                        </div>
+                        <div className="pay-page__methods">
+                          <button
+                            type="button"
+                            className="btn btn--ghost btn--wide pay-page__method"
+                            disabled={paymentLoading !== null || !userUuid}
+                            onClick={() => void handlePayment(renewMethod.id, autoRenewOn)}
+                          >
+                            {paymentLoading === renewMethod.id ? (
+                              <Loader2 className="pay-page__spinner pay-page__spinner--sm" aria-label="Загрузка" />
+                            ) : autoRenewOn ? (
+                              `Оплатить ${price.toLocaleString("ru-RU")} ₽ с автопродлением`
+                            ) : (
+                              `Оплатить ${price.toLocaleString("ru-RU")} ₽`
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn--ghost btn--wide"
+                            disabled={paymentLoading !== null}
+                            onClick={() => setSbpStep(false)}
+                          >
+                            Другой способ оплаты
+                          </button>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <span className="plan__eyebrow">Способ оплаты</span>
+                        <div className="pay-page__methods">
+                          {paymentMethods.map((m) => (
                             <button
+                              key={m.id}
                               type="button"
                               className="btn btn--ghost btn--wide pay-page__method"
                               disabled={paymentLoading !== null || !userUuid || isPromoUnsupportedMethod(m, activePromo)}
-                              onClick={() => (withAutoRenew ? void handlePayment(m.id, true) : handlePaymentMethodClick(m))}
+                              onClick={() =>
+                                canAutoRenew && !activePromo && renewMethod?.id === m.id ? setSbpStep(true) : handlePaymentMethodClick(m)
+                              }
                             >
                               {paymentLoading === m.id ? (
                                 <Loader2 className="pay-page__spinner pay-page__spinner--sm" aria-label="Загрузка" />
                               ) : (
                                 <>
-                                  {withAutoRenew ? `${m.label} с автопродлением` : m.label}
+                                  {m.label}
                                   {isPromoUnsupportedMethod(m, activePromo) ? (
                                     <span className="pay-page__method-note">· не работает с промокодом</span>
                                   ) : null}
                                 </>
                               )}
                             </button>
-                            {renewHere && price != null ? (
-                              <div className="pay-page__autorenew">
-                                <label className="pay-page__autorenew-check">
-                                  <input
-                                    type="checkbox"
-                                    checked={autoRenewOn}
-                                    disabled={Boolean(activePromo) || paymentLoading !== null}
-                                    onChange={(e) => setAutoRenew(e.target.checked)}
-                                  />
-                                  <span>
-                                    Продлевать автоматически: {price.toLocaleString("ru-RU")} ₽{" "}
-                                    {autoRenewPeriodText("monthly", months)} через СБП, пока вы не отключите. Согласен с{" "}
-                                    <Link to="/terms" target="_blank" rel="noopener noreferrer">
-                                      условиями автоплатежа
-                                    </Link>
-                                    .
-                                  </span>
-                                </label>
-                                <p className="pay-page__autorenew-note">
-                                  {activePromo
-                                    ? "С промокодом автопродление не подключается."
-                                    : `Первое списание сейчас, дальше ${autoRenewPeriodText("monthly", months)}. Отключить можно в личном кабинете в один клик.`}
-                                </p>
-                              </div>
-                            ) : null}
-                          </Fragment>
-                        );
-                      })}
-                    </div>
+                          ))}
+                        </div>
+                      </>
+                    )}
                   </>
                 )}
               </div>
