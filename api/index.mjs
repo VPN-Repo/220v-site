@@ -2246,7 +2246,7 @@ app.post("/api/checkout", requireSession, checkoutSessionLimiter, async (req, re
       if (!product) {
         return clientError(res, 400, "Этот тариф не поддерживается");
       }
-      if (autoRenew && (method.provider !== "cashera" || !product.auto_renew)) {
+      if (autoRenew && (method.provider !== "cashera" || method.type !== "sbp" || !product.auto_renew)) {
         return clientError(res, 400, "Автопродление недоступно для этого тарифа или способа оплаты", {
           code: "auto_renew_unavailable",
         });

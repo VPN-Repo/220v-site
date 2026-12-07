@@ -35,8 +35,8 @@ beforeEach(async () => {
   globalThis.fetch = async (url, options = {}) => {
     const path = new URL(url).pathname;
     const json = (data, status = 200) => new Response(JSON.stringify(data), { status });
-    if (path === "/v1/payments/list") return json([{ id: 2, type: "sbp" }, { id: 13, type: "crypto" }]);
-    if (path === "/v1/payments/methods") return json([{ id: 2, provider: "cashera" }, { id: 13, provider: "platega" }]);
+    if (path === "/v1/payments/list") return json([{ id: 2, type: "sbp" }, { id: 11, type: "card" }, { id: 13, type: "crypto" }]);
+    if (path === "/v1/payments/methods") return json([{ id: 2, provider: "cashera" }, { id: 11, provider: "cashera" }, { id: 13, provider: "platega" }]);
     if (path === "/v1/products/list") {
       return json([
         { name: "basic_1m", price: 455, duration: "720h", type: "new_tariff", auto_renew: true },
@@ -72,6 +72,13 @@ describe("auto-renew checkout", () => {
   it("needs the consent box", async () => {
     const r = await checkout({ product_key: "sub_1m", payment_method: 2, auto_renew: true });
     assert.equal(r.status, 400);
+    assert.equal(checkoutCalls.length, 0);
+  });
+
+  it("refuses a cashera method other than SBP", async () => {
+    const r = await checkout({ product_key: "sub_1m", payment_method: 11, auto_renew: true, auto_renew_consent: true });
+    assert.equal(r.status, 400);
+    assert.equal(r.body.code, "auto_renew_unavailable");
     assert.equal(checkoutCalls.length, 0);
   });
 

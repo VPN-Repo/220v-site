@@ -3,10 +3,9 @@ import { useEffect, useState } from "react";
 import { apiGet } from "@/lib/api";
 import type { BillingPaymentMethod } from "@/lib/paymentMethods";
 
-/** Auto-renewal runs through a Cashera SBP subscription, so only Cashera methods offer it. */
+/** Auto-renewal is a Cashera SBP subscription: only the SBP method served by Cashera offers it. */
 export function autoRenewMethod(methods: BillingPaymentMethod[]): BillingPaymentMethod | null {
-  const cashera = methods.filter((m) => m.provider === "cashera");
-  return cashera.find((m) => m.type === "sbp") ?? cashera[0] ?? null;
+  return methods.find((m) => m.type === "sbp" && m.provider?.toLowerCase() === "cashera") ?? null;
 }
 
 /** "каждый месяц", "каждые 6 месяцев", "каждый год" for a Cashera period or a tariff length in months. */
