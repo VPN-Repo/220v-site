@@ -14,7 +14,7 @@ import LandingShell from "@/pages/landing/LandingShell";
 import LandingFooter from "@/pages/landing/LandingFooter";
 import { isActivePaidSubscription, subscriptionMsLeft } from "@/lib/lteTraffic";
 import { track } from "@/lib/funnel";
-import { autoRenewMethod, autoRenewPeriodText } from "@/lib/autoRenew";
+import { autoRenewMethod, autoRenewPeriodText, useAutoRenewEnabled } from "@/lib/autoRenew";
 
 type BillingMeta = {
   payments?: BillingPaymentMethod[];
@@ -60,6 +60,7 @@ const TariffPay = () => {
   const [billingError, setBillingError] = useState<string | null>(null);
   const [paymentLoading, setPaymentLoading] = useState<number | null>(null);
   const [autoRenew, setAutoRenew] = useState(false);
+  const autoRenewEnabled = useAutoRenewEnabled();
   const { activePromo, refreshActivePromo } = usePromo();
   useEffect(() => {
     if (!productKey) {
@@ -108,7 +109,7 @@ const TariffPay = () => {
   const price = typeof product?.price === "number" ? product.price : null;
   // The box is shown only when the brand pays through Cashera and RMW says the tariff can renew.
   const renewMethod = billingMeta?.payments?.length ? autoRenewMethod(billingMeta.payments) : null;
-  const canAutoRenew = Boolean(renewMethod && product?.auto_renew && price != null);
+  const canAutoRenew = Boolean(renewMethod && product?.auto_renew && price != null && !autoRenewEnabled);
   const autoRenewOn = canAutoRenew && autoRenew && !activePromo;
 
   const handlePayment = async (paymentMethod: number, withAutoRenew = false) => {

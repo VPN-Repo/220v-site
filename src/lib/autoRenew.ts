@@ -1,3 +1,6 @@
+import { useEffect, useState } from "react";
+
+import { apiGet } from "@/lib/api";
 import type { BillingPaymentMethod } from "@/lib/paymentMethods";
 
 /** Auto-renewal runs through a Cashera SBP subscription, so only Cashera methods offer it. */
@@ -25,3 +28,18 @@ export type AutoRenewState = {
   next_charge_at?: string | null;
   confirmation_url?: string | null;
 };
+
+/** True while auto-renewal is already on: then the box is hidden (RMW would refuse with 409). */
+export function useAutoRenewEnabled(): boolean {
+  const [enabled, setEnabled] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    void apiGet<{ auto_renew?: { enabled?: boolean } }>("/me/auto-renew").then(({ data }) => {
+      if (alive) setEnabled(Boolean(data?.auto_renew?.enabled));
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+  return enabled;
+}
