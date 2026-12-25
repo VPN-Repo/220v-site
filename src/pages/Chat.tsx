@@ -16,25 +16,14 @@ import LandingFooter from "@/pages/landing/LandingFooter";
 import LandingShell from "@/pages/landing/LandingShell";
 import { lockDocumentScroll } from "@/lib/scrollLock";
 import { track } from "@/lib/funnel";
-
-type ChatAttachmentKind = "image" | "video" | "zip" | "file";
-
-type ChatAttachment = {
-  url: string;
-  fileName: string;
-  mimeType?: string;
-  kind?: ChatAttachmentKind;
-};
-
-type ChatMessage = {
-  id: number;
-  text: string;
-  sender: "client" | "operator";
-  operatorName: string | null;
-  dateTime: string;
-  status: string;
-  attachments?: ChatAttachment[];
-};
+import {
+  chatTimeline,
+  updateHistory,
+  type ChatAttachment,
+  type ChatAttachmentKind,
+  type ChatMessage,
+  type PendingMessage,
+} from "@/lib/chatHistory";
 
 type ClientIdResponse = {
   clientId?: string;
@@ -43,11 +32,12 @@ type ClientIdResponse = {
 type MessagesResponse = {
   messages?: ChatMessage[];
   hasVisitor?: boolean;
+  typing?: boolean;
+  searchId?: number | null;
 };
 
 type SendResponse = {
   messageId?: number | null;
-  clientId?: string;
 };
 
 type ChatAttachmentUploadResponse = {
@@ -64,10 +54,6 @@ type DialogStatusResponse = {
 
 type OperatorListResponse = {
   onlineCount?: number;
-};
-
-type OperatorTypingResponse = {
-  typing?: boolean;
 };
 
 async function talkmePost<T>(
@@ -107,33 +93,9 @@ async function uploadChatAttachment(
   return (data ?? {}) as ChatAttachmentUploadResponse;
 }
 
-function wait(ms: number): Promise<void> {
-  return new Promise((resolve) => window.setTimeout(resolve, ms));
-}
-
-function messageMatchesSentMessage(
-  message: ChatMessage,
-  optimisticMessage: ChatMessage,
-  sentMessageId?: number | null,
-): boolean {
-  if (sentMessageId && message.id === sentMessageId) return true;
-  if (message.sender !== "client") return false;
-
-  const sentAt = Date.parse(optimisticMessage.dateTime);
-  const messageAt = Date.parse(message.dateTime);
-  if (Number.isFinite(sentAt) && Number.isFinite(messageAt) && messageAt < sentAt - 10_000) {
-    return false;
-  }
-
-  const sentText = optimisticMessage.text.trim();
-  return sentText ? message.text.includes(sentText) : Boolean(optimisticMessage.attachments?.length);
-}
-
-/** Сообщения — каждые 8 с; мета (операторы, статус, typing) — каждые 20 с. */
 const CHAT_MESSAGES_POLL_MS = 8_000;
-const CHAT_META_POLL_MS = 20_000;
-/** Догоняем свежеотправленное сообщение чаще, чем обычный поллинг. */
-const CHAT_SEND_SYNC_DELAYS_MS = [700, 1500, 2500, 4000];
+const CHAT_ACTIVE_POLL_MS = 5_000;
+const CHAT_META_POLL_MS = 45_000;
 
 function formatMessageTime(value: string): string {
   if (!value) return "";
@@ -369,16 +331,19 @@ const Chat = () => {
   useEffect(() => {
     track("support_open", { once: true });
   }, []);
+  const sidebar = useDashboardSidebarItems();
+  return <ChatSession key={sidebar.email} {...sidebar} />;
+};
+
+const ChatSession = ({ email, items, handleLogout }: ReturnType<typeof useDashboardSidebarItems>) => {
   const navigate = useNavigate();
-  const { email, items, handleLogout } = useDashboardSidebarItems();
   const [announcement, setAnnouncement] = useState<string | null>(null);
-  const [clientId, setClientId] = useState("");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [draft, setDraft] = useState("");
   const [initialLoading, setInitialLoading] = useState(true);
-  const [messagesLoading, setMessagesLoading] = useState(false);
   const [sending, setSending] = useState(false);
   const [composerFocused, setComposerFocused] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [statusLabel, setStatusLabel] = useState<string | null>(null);
   const [onlineCount, setOnlineCount] = useState<number | null>(null);
@@ -390,9 +355,13 @@ const Chat = () => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const previewUrlsRef = useRef<Set<string>>(new Set());
-  const mountedRef = useRef(true);
   /** Отправленные сообщения, которых ещё нет в ответе Talk-Me. */
-  const pendingMessagesRef = useRef<ChatMessage[]>([]);
+  const pendingMessagesRef = useRef<PendingMessage[]>([]);
+  const historyRef = useRef<ChatMessage[]>([]);
+  const visitorRef = useRef<number | null>(null);
+  const retryAtRef = useRef(0);
+  const syncAfterSendRef = useRef(() => {});
+  const localIdRef = useRef(0);
   /** Follow new messages only while the user is at the end of the list. */
   const stickToBottomRef = useRef(true);
 
@@ -431,86 +400,42 @@ const Chat = () => {
     textarea.style.overflowY = hasMaxHeight && textarea.scrollHeight > parsedMaxHeight ? "auto" : "hidden";
   }, []);
 
-  /**
-   * Ответ Talk-Me индексирует свежее сообщение с задержкой, поэтому только что
-   * отправленные сообщения держим отдельно и подмешиваем в конец, пока они не
-   * появятся в истории — иначе поллинг стирал бы их из списка.
-   */
-  const withPendingMessages = useCallback((loaded: ChatMessage[]): ChatMessage[] => {
-    const stillPending = pendingMessagesRef.current.filter(
-      (pending) => !loaded.some((message) => messageMatchesSentMessage(message, pending, null)),
-    );
-    pendingMessagesRef.current = stillPending;
-    return stillPending.length > 0 ? [...loaded, ...stillPending] : loaded;
+  const renderHistory = useCallback(() => {
+    const timeline = chatTimeline(historyRef.current, pendingMessagesRef.current);
+    pendingMessagesRef.current = timeline.pending;
+    setMessages(timeline.messages);
   }, []);
 
-  const loadMessages = useCallback(
-    async ({ silent = false }: { silent?: boolean } = {}) => {
-      if (!silent) setMessagesLoading(true);
-      try {
-        // Идентификация — на бэкенде: он выбирает посетителя Talk-Me по сессии
-        // и читает диалог по `searchId`.
-        const data = await talkmePost<MessagesResponse>(
-          "/talkme/messages",
-          { limit: 200 },
-          handleAuthError,
-        );
-        if (!mountedRef.current) return;
-        setMessages(withPendingMessages(Array.isArray(data.messages) ? data.messages : []));
-        setError(null);
-      } catch (err) {
-        if (!mountedRef.current) return;
-        setError(err instanceof Error ? err.message : "Не удалось загрузить сообщения");
-      } finally {
-        if (!silent) setMessagesLoading(false);
-      }
-    },
-    [handleAuthError, withPendingMessages],
-  );
-
-  /**
-   * После отправки Talk-Me отдаёт сообщение в истории не сразу, поэтому
-   * несколько раз перезапрашиваем её с нарастающей паузой. Что не догнали —
-   * доберёт обычный поллинг, optimistic-сообщение до этого остаётся на экране.
-   */
-  const syncMessagesAfterSend = useCallback(async (): Promise<void> => {
-    for (const delay of CHAT_SEND_SYNC_DELAYS_MS) {
-      if (!mountedRef.current || pendingMessagesRef.current.length === 0) return;
-      await wait(delay);
-      if (!mountedRef.current) return;
-      await loadMessages({ silent: true });
+  const loadMessages = useCallback(async (signal: AbortSignal) => {
+    const result = await apiPost<MessagesResponse>("/talkme/messages", { limit: 200 }, signal);
+    if (signal.aborted) return;
+    if (result.status === 401) return handleAuthError();
+    if (result.status === 429) {
+      retryAtRef.current = Date.now() + 1000 * (result.retryAfterSec || 15);
     }
-  }, [loadMessages]);
+    if (result.error) throw result.error;
+    const data = result.data;
+    setOperatorTyping(data?.typing === true);
+    if (data?.hasVisitor !== false && Array.isArray(data?.messages)) {
+      const visitor = data.searchId ?? null;
+      const previous = visitorRef.current === visitor ? historyRef.current : [];
+      visitorRef.current = visitor;
+      historyRef.current = updateHistory(previous, data.messages);
+      renderHistory();
+    }
+    setError(null);
+  }, [handleAuthError, renderHistory]);
 
   const refreshMeta = useCallback(async () => {
-    const requests: Promise<void>[] = [
+    await Promise.all([
       talkmePost<OperatorListResponse>("/talkme/operator-list", {}, handleAuthError)
         .then((data) => setOnlineCount(typeof data.onlineCount === "number" ? data.onlineCount : null))
         .catch(() => setOnlineCount(null)),
-    ];
-
-    requests.push(
       talkmePost<DialogStatusResponse>("/talkme/dialog-status", {}, handleAuthError)
         .then((data) => setStatusLabel(data.statusLabel || null))
         .catch(() => setStatusLabel(null)),
-    );
-
-    if (clientId) {
-      requests.push(
-        talkmePost<OperatorTypingResponse>(
-          "/talkme/operator-typing-status",
-          { clientId },
-          handleAuthError,
-        )
-          .then((data) => setOperatorTyping(data.typing === true))
-          .catch(() => setOperatorTyping(false)),
-      );
-    } else {
-      setOperatorTyping(false);
-    }
-
-    await Promise.all(requests);
-  }, [clientId, handleAuthError]);
+    ]);
+  }, [handleAuthError]);
 
   useEffect(() => {
     if (!email) return;
@@ -523,7 +448,6 @@ const Chat = () => {
         const syntheticClientId = typeof data.clientId === "string" ? data.clientId.trim() : "";
         if (!syntheticClientId) return;
 
-        setClientId((prev) => prev || syntheticClientId);
         ensureTalkMeScript({ clientId: syntheticClientId });
 
         const syncClientInfo = () => {
@@ -562,62 +486,82 @@ const Chat = () => {
   }, [email]);
 
   useEffect(() => {
-    let cancelled = false;
+    if (!email) return;
+    let timer: number | undefined;
+    let active: AbortController | null = null;
+    let afterSend = false;
+    let activeUntil = 0;
+    let lastStart = 0;
 
-    loadMessages({ silent: true }).finally(() => {
-      if (!cancelled) setInitialLoading(false);
-    });
-
-    return () => {
-      cancelled = true;
+    // One history request at a time, including after sending and restoring a mobile tab.
+    const schedule = (delay: number) => {
+      window.clearTimeout(timer);
+      if (document.hidden || active) return;
+      timer = window.setTimeout(poll, Math.max(delay, retryAtRef.current - Date.now()));
     };
-  }, [loadMessages]);
+    const poll = async () => {
+      if (active || document.hidden) return;
+      const request = new AbortController();
+      active = request;
+      lastStart = Date.now();
+      afterSend = false;
+      const timeout = window.setTimeout(() => request.abort(), 15_000);
+      try {
+        await loadMessages(request.signal);
+      } catch (err) {
+        if (active === request) setError(err instanceof Error ? err.message : "Не удалось загрузить сообщения");
+      } finally {
+        window.clearTimeout(timeout);
+        if (active === request) {
+          if (request.signal.aborted) setError("Чат не ответил вовремя. Повторяем запрос.");
+          active = null;
+          setInitialLoading(false);
+          const interval = Date.now() < activeUntil ? CHAT_ACTIVE_POLL_MS : CHAT_MESSAGES_POLL_MS;
+          schedule(afterSend ? 700 : interval);
+        }
+      }
+    };
+    const pause = () => {
+      window.clearTimeout(timer);
+      active?.abort();
+      active = null;
+      lastStart = 0;
+    };
+    const resume = () => {
+      if (document.hidden) return pause();
+      if (!lastStart || Date.now() - lastStart >= 1000) schedule(0);
+    };
+    syncAfterSendRef.current = () => {
+      activeUntil = Date.now() + 60_000;
+      afterSend = true;
+      schedule(700);
+    };
+    resume();
+    document.addEventListener("visibilitychange", resume);
+    window.addEventListener("pageshow", resume);
+    window.addEventListener("pagehide", pause);
+    window.addEventListener("online", resume);
+    window.addEventListener("focus", resume);
+    return () => {
+      pause();
+      syncAfterSendRef.current = () => {};
+      document.removeEventListener("visibilitychange", resume);
+      window.removeEventListener("pageshow", resume);
+      window.removeEventListener("pagehide", pause);
+      window.removeEventListener("online", resume);
+      window.removeEventListener("focus", resume);
+    };
+  }, [email, loadMessages]);
 
   useEffect(() => {
-    if (typeof document === "undefined") return;
-
-    let messagesTimer: number | null = null;
-    let metaTimer: number | null = null;
-
-    const stopPolling = () => {
-      if (messagesTimer !== null) {
-        window.clearInterval(messagesTimer);
-        messagesTimer = null;
-      }
-      if (metaTimer !== null) {
-        window.clearInterval(metaTimer);
-        metaTimer = null;
-      }
+    if (!email) return;
+    const refresh = () => {
+      if (!document.hidden && Date.now() >= retryAtRef.current) void refreshMeta();
     };
-
-    const startPolling = () => {
-      stopPolling();
-      messagesTimer = window.setInterval(() => {
-        void loadMessages({ silent: true });
-      }, CHAT_MESSAGES_POLL_MS);
-      metaTimer = window.setInterval(() => {
-        void refreshMeta();
-      }, CHAT_META_POLL_MS);
-    };
-
-    const syncPolling = () => {
-      if (document.hidden) {
-        stopPolling();
-        return;
-      }
-      void loadMessages({ silent: true });
-      void refreshMeta();
-      startPolling();
-    };
-
-    syncPolling();
-    document.addEventListener("visibilitychange", syncPolling);
-
-    return () => {
-      document.removeEventListener("visibilitychange", syncPolling);
-      stopPolling();
-    };
-  }, [loadMessages, refreshMeta]);
+    refresh();
+    const timer = window.setInterval(refresh, CHAT_META_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [email, refreshMeta]);
 
   useEffect(() => {
     scrollMessagesToEnd();
@@ -667,10 +611,7 @@ const Chat = () => {
   }, [messages]);
 
   useEffect(() => {
-    mountedRef.current = true;
-
     return () => {
-      mountedRef.current = false;
       previewUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
       previewUrlsRef.current.clear();
     };
@@ -726,7 +667,7 @@ const Chat = () => {
       : null;
 
     const optimisticMessage: ChatMessage = {
-      id: -Date.now(),
+      id: --localIdRef.current,
       text,
       sender: "client",
       operatorName: null,
@@ -738,16 +679,22 @@ const Chat = () => {
     setDraft("");
     clearSelectedFile();
     stickToBottomRef.current = true;
-    pendingMessagesRef.current = [...pendingMessagesRef.current, optimisticMessage];
-    setMessages((prev) => [...prev, optimisticMessage]);
+    const pending: PendingMessage = {
+      message: optimisticMessage,
+      lastKnownId: Math.max(0, ...historyRef.current.map((message) => message.id)),
+    };
+    pendingMessagesRef.current.push(pending);
+    renderHistory();
+    setInitialLoading(false);
     setSending(true);
-    setError(null);
+    setSendError(null);
 
     try {
       const attachment = fileToSend ? await uploadChatAttachment(fileToSend, handleAuthError) : null;
       if (fileToSend && !attachment?.url) {
         throw new Error("Файл загружен, но сервер не вернул ссылку");
       }
+      pending.attachmentUrl = attachment?.url;
       const data = await talkmePost<SendResponse>(
         "/talkme/send",
         {
@@ -760,20 +707,19 @@ const Chat = () => {
         handleAuthError,
       );
 
-      if (data.clientId) {
-        setClientId(data.clientId);
-      }
-      await syncMessagesAfterSend();
-      await refreshMeta();
+      pending.acknowledged = true;
+      if (data.messageId) pending.sentId = Number(data.messageId);
+      renderHistory();
+      syncAfterSendRef.current();
     } catch (err) {
       // The composer stays editable while sending; keep anything typed meanwhile.
       setDraft((current) => [text, current.trim() ? current : ""].filter(Boolean).join("\n"));
       setSelectedFile(fileToSend);
       pendingMessagesRef.current = pendingMessagesRef.current.filter(
-        (message) => message.id !== optimisticMessage.id,
+        (item) => item !== pending,
       );
-      setMessages((prev) => prev.filter((message) => message.id !== optimisticMessage.id));
-      setError(err instanceof Error ? err.message : "Не удалось отправить сообщение");
+      renderHistory();
+      setSendError(err instanceof Error ? err.message : "Не удалось отправить сообщение");
     } finally {
       setSending(false);
     }
@@ -839,9 +785,9 @@ const Chat = () => {
                 </div>
                 <p className="support2-chat__hours">Работаем ежедневно: 05:00–01:00 МСК</p>
 
-                {error ? (
+                {sendError || error ? (
                   <div className="support2-chat__error" role="alert">
-                    {error}
+                    {sendError || error}
                   </div>
                 ) : null}
 
@@ -970,7 +916,6 @@ const Chat = () => {
                   </div>
                 </form>
 
-                {messagesLoading ? <p className="support2-chat__sync">Обновляем сообщения...</p> : null}
               </section>
             </div>
           </div>

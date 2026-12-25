@@ -194,8 +194,14 @@ function ownSiteHosts(req) {
 /** Talk-Me отдаёт время как `YYYY-MM-DD HH:mm:ss` в UTC. */
 function talkMeDateToMs(value) {
   if (typeof value !== "string" || !value.trim()) return 0;
-  const parsed = Date.parse(`${value.trim().replace(" ", "T")}Z`);
+  const iso = value.trim().replace(" ", "T");
+  const parsed = Date.parse(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(iso) ? iso : iso + "Z");
   return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function messageTime(message) {
+  const utc = talkMeDateToMs(message.dateTimeUTC);
+  return utc ? new Date(utc).toISOString() : message.dateTime || "";
 }
 
 function mapTalkMeClient(c) {
@@ -218,11 +224,18 @@ function mapTalkMeClient(c) {
   };
 }
 
-async function findTalkMeClientsForEmail(email) {
-  const result = await talkmeRequest("/chat/client/search", {
-    email: String(email || "").trim().toLowerCase(),
-  });
-  return (result?.clients || []).map(mapTalkMeClient);
+// History and dialog status can start together. Never cache completed lookups.
+// Each request still checks its own site, session and visitor.
+const pendingSearches = new Map();
+function findTalkMeClientsForEmail(email) {
+  const key = String(email || "").trim().toLowerCase();
+  if (!pendingSearches.has(key)) {
+    const lookup = talkmeRequest("/chat/client/search", { email: key })
+      .then((result) => (result?.clients || []).map(mapTalkMeClient))
+      .finally(() => pendingSearches.delete(key));
+    pendingSearches.set(key, lookup);
+  }
+  return pendingSearches.get(key);
 }
 
 function isOwnTalkMeClient(client, syntheticClientId, hosts) {
@@ -382,6 +395,10 @@ async function talkmeRequest(path, body, { retries = 1 } = {}) {
       const errMsg = data?.error?.descr || `Ошибка чата (${r.status})`;
       const err = new Error(errMsg);
       err.statusCode = r.status >= 400 && r.status < 600 ? r.status : 502;
+      if (r.status === 429) {
+        const wait = Number(r.headers.get("retry-after"));
+        if (Number.isFinite(wait) && wait > 0) err.retryAfterSec = Math.ceil(wait);
+      }
       err.talkmeErrorDescr = data?.error?.descr || null;
       throw err;
     }
@@ -530,11 +547,13 @@ function countOnlineOperatorsFromGetListResult(result) {
     const { afterId, limit: rawLimit } = req.body;
     const body = {
       client: lookup.client,
-      orderDirection: "asc",
+      // Без курсора берём конец переписки, иначе в длинном диалоге новые ответы не видны.
+      orderDirection: "desc",
       limit: Math.min(Math.max(Number(rawLimit) || 100, 1), 500),
     };
 
     if (typeof afterId === "number" && afterId > 0) {
+      body.orderDirection = "asc";
       body.firstMessageId = afterId;
     }
 
@@ -548,18 +567,21 @@ function countOnlineOperatorsFromGetListResult(result) {
         text: m.text || m.content?.text || "",
         sender: m.whoSend === "operator" ? "operator" : "client",
         operatorName: m.operatorName || null,
-        dateTime: m.dateTimeUTC || m.dateTime || "",
+        dateTime: messageTime(m),
         status: m.status || "",
-      }));
+      }))
+      .sort((a, b) => Date.parse(a.dateTime) - Date.parse(b.dateTime) || a.id - b.id);
 
     return res.json({
       messages,
       count: result?.count || 0,
       searchId: lookup.searchId,
       hasVisitor: true,
+      typing: Boolean(getOperatorTyping(getTalkMeIdentity(req).clientId)),
     });
   } catch (err) {
     const { message, status } = talkmeRouteError(err);
+    if (status === 429 && err.retryAfterSec) res.set("Retry-After", String(err.retryAfterSec));
     return res.status(status).json({ error: message });
   }
 });
@@ -649,22 +671,10 @@ async function setTalkmeClientInfo({ clientId, name, email, customData }) {
   }
 
   const payload = { client };
-  console.info(
-    "[talkme/setInfo] → chat/client/setInfo payload:",
-    JSON.stringify(payload),
-  );
-
   try {
-    const result = await talkmeRequest("/chat/client/setInfo", payload);
-    console.info(
-      "[talkme/setInfo] ← chat/client/setInfo result:",
-      JSON.stringify(result ?? null),
-    );
-  } catch (err) {
-    console.error(
-      "[talkme/setInfo] ✕ chat/client/setInfo failed:",
-      err?.message || err,
-    );
+    await talkmeRequest("/chat/client/setInfo", payload);
+  } catch {
+    console.warn("[talkme/setInfo] failed");
   }
 }
 
@@ -711,27 +721,8 @@ async function setTalkmeClientInfo({ clientId, name, email, customData }) {
       message: { text: messageParts.join("\n") },
     };
 
-    console.info(
-      "[talkme/send] → sendToOperator payload:",
-      JSON.stringify(sendPayload),
-    );
-
-    let result;
-    try {
-      result = await talkmeRequest("/chat/message/sendToOperator", sendPayload);
-    } catch (talkmeErr) {
-      console.error(
-        "[talkme/send] ✕ sendToOperator failed:",
-        talkmeErr?.message || talkmeErr,
-      );
-      throw talkmeErr;
-    }
-
-    console.info(
-      "[talkme/send] ← sendToOperator result:",
-      JSON.stringify(result),
-    );
-
+    // При обрыве связи Talk-Me мог уже принять сообщение. Повтор создаст дубль.
+    const result = await talkmeRequest("/chat/message/sendToOperator", sendPayload, { retries: 0 });
     const rawMessageId = result?.id ?? result?.messageId ?? result?.message?.id ?? null;
     const numericMessageId = Number(rawMessageId);
     const messageId = Number.isFinite(numericMessageId) && numericMessageId > 0 ? numericMessageId : null;
@@ -907,8 +898,7 @@ function getOperatorTyping(clientId) {
 
 /**
  * Возвращает локальное состояние «оператор печатает для клиента X», которое
- * обновляется при вызовах `POST /api/talkme/send-typing`. Используется
- * `Chat.tsx` для отрисовки typing-индикатора в кастомном UI чата.
+ * обновляется при вызовах `POST /api/talkme/send-typing`. Сохранено для прежних клиентов.
  *
  * Тело запроса: `{ clientId: string }`.
  * Ответ: `{ typing: bool, operatorLogin: string | null, secondsLeft: number }`.
@@ -928,6 +918,27 @@ function getOperatorTyping(clientId) {
   });
 });
 
+// Cache only the common count. Filtered requests and failures are never cached.
+let operatorCount;
+let operatorCountUntil = 0;
+let loadingOperators;
+async function onlineOperators(body) {
+  if (Object.keys(body).length) {
+    return countOnlineOperatorsFromGetListResult(await talkmeRequest("/chat/operator/getList", body));
+  }
+  if (Date.now() < operatorCountUntil) return operatorCount;
+  if (!loadingOperators) {
+    loadingOperators = talkmeRequest("/chat/operator/getList", {})
+      .then((result) => {
+        operatorCount = countOnlineOperatorsFromGetListResult(result);
+        operatorCountUntil = Date.now() + 30_000;
+        return operatorCount;
+      })
+      .finally(() => { loadingOperators = null; });
+  }
+  return loadingOperators;
+}
+
 /** Прокси к Talk-Me `POST /chat/operator/getList` — список операторов и признак онлайн. */
   app.post("/api/talkme/operator-list", ...talkmeProtected, async (req, res) => {
   try {
@@ -935,8 +946,7 @@ function getOperatorTyping(clientId) {
       req.body && typeof req.body === "object" && !Array.isArray(req.body)
         ? req.body
         : {};
-    const result = await talkmeRequest("/chat/operator/getList", body);
-    const onlineCount = countOnlineOperatorsFromGetListResult(result);
+    const onlineCount = await onlineOperators(body);
     return res.json({ onlineCount });
   } catch (err) {
     const { message, status } = talkmeRouteError(err);

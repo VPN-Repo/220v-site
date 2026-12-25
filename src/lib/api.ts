@@ -92,9 +92,10 @@ export function apiGet<T>(path: string) {
   return apiFetch<T>(path, { method: "GET" });
 }
 
-export function apiPost<T>(path: string, body?: Record<string, unknown>) {
+export function apiPost<T>(path: string, body?: Record<string, unknown>, signal?: AbortSignal) {
   return apiFetch<T>(path, {
     method: "POST",
+    signal,
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
 }
